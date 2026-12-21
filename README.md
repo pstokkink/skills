@@ -40,4 +40,5 @@ directly from npm, and the skills are fetched from this GitHub repository.
 | Name | Description |
 | --- | --- |
 | [`/bump-version`](./bump-version/SKILL.md) | Bump a Python project version and prepare the release metadata. |
+| [`/merge-dependabot-prs`](./merge-dependabot-prs/SKILL.md) | Approve and merge eligible minor and patch Dependabot updates across team repositories. |
 | [`/mentor`](./mentor/SKILL.md) | Guide developer-led planning before implementation and check understanding before handoff, with optional private learning history. |
