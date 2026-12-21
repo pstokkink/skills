@@ -1,8 +1,7 @@
 ---
 name: merge-dependabot-prs
-description: 'Merge eligible Dependabot updates across the Datadiensten team. Use when asked to approve or merge Dependabot PRs, preview eligible updates, or process dependency updates across team repositories.'
+description: 'Process eligible Dependabot updates across the Datadiensten team, summarize them, and request approval before merging.'
 user-invocable: true
-argument-hint: '[--dry-run]'
 ---
 
 # Merge Dependabot PRs
@@ -21,9 +20,14 @@ Approve and merge only a PR that meets every condition:
 
 Treat missing version or dependency-scope evidence as ineligible. Do not treat an unreadable check result as “no checks.” Leave excluded PRs open and report why. Never bypass repository rules, required reviews, checks, or merge queues.
 
-## Mode
+## Preview and approval
 
-Run normally to approve and merge eligible PRs. When invoked with `--dry-run` (or when the user asks for a dry run), perform discovery, classification, rebase/readiness checks, and CI checks, but do not approve or merge any PR. Report eligible PRs as “would approve and merge” with the selected merge method.
+Always begin with a preview: discover and classify PRs, check readiness and CI, then present the complete preview report before asking for approval. Do not approve or merge anything before that report is shown. Then use the `ask_user` tool to ask “Do you want to merge the eligible PRs?” Provide Yes/No options with Yes as the default, and accept free-text selections.
+
+- “Yes” authorizes all PRs reported as eligible and ready to merge.
+- “No”, a declined prompt, or a cancelled prompt authorizes no merges.
+- A free-text response may select a subset of eligible PRs or exclude specific PRs. Merge only the PRs clearly authorized by the response; clarify ambiguous selections before acting.
+- Excluded or blocked PRs are never included in the authorized set.
 
 ## Procedure
 
@@ -62,30 +66,52 @@ For grouped PRs, classify every dependency separately; exclude the whole PR if a
 
 Completion criterion: every open Dependabot PR in every repository has a recorded eligibility decision and a specific reason for each exclusion.
 
-### 3. Process each repository serially
+### 3. Preview each repository serially
 
-Handle one PR at a time, in repository and PR-number order. After classification, use the reusable helper for each eligible PR:
+Handle one PR at a time, in repository and PR-number order. For every eligible PR, use the reusable helper in preview mode:
 
 ```bash
 bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --dry-run
-bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --merge
 ```
 
-Run exactly one mode. For a major development-dependency update, add `--require-checks` to the helper invocation; this prevents the no-check policy from applying:
+For a major development-dependency update, add `--require-checks` to the helper invocation; this prevents the no-check policy from applying:
 
 ```bash
 bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --dry-run --require-checks
-bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --merge --require-checks
 ```
 
-The helper re-reads the repository's merge settings and the PR's current state, waits for a current mergeable head, runs and verifies any reported CI, and compares the head SHA before acting. `--dry-run` performs no approval or merge. `--merge` approves only after the applicable check policy passes, confirms the PR is still clean at the checked SHA, then merges with the selected method and `--match-head-commit` to close the final head-change race. If the head changes, it reruns readiness and CI for that head. GitHub CLI automatically enrolls a ready PR in a required merge queue; the helper waits for GitHub to confirm the PR is merged. If GitHub instead requires auto-merge, it uses `--auto` with the selected method. A nonzero exit or `BLOCKED` result means skip that PR and report the observed reason; never bypass required reviews, checks, queues, or repository rules.
+The helper re-reads the repository's merge settings and the PR's current state, waits for a current mergeable head, runs and verifies any reported CI, and compares the head SHA. A successful preview reports “WOULD APPROVE AND MERGE” with the selected method; a nonzero exit or `BLOCKED` result means report the observed reason and do not treat that PR as eligible for approval.
 
 When waiting for a Dependabot rebase or a queued merge, the helper uses `gh event listen` for pull-request head/conflict/state changes where available, then re-fetches the PR. Event subscriptions are preview-only on `github.com`, do not replay earlier events, and may miss events during a disconnect; the helper therefore rechecks state at bounded intervals and falls back to polling if event listening is unavailable. If checks exist, the helper waits with `gh pr checks --watch` and requires every result to pass. Major development-dependency updates also require at least one reported check.
 
-If a PR is excluded or blocked, continue to the next PR in number order unless the GitHub API/authentication failure prevents reliable processing of the repository. Never start a later PR in the same repository until the preceding merge is confirmed or explicitly skipped.
+If a PR is excluded or blocked, continue to the next PR in number order unless the GitHub API/authentication failure prevents reliable processing of the repository.
 
-Completion criterion: in normal mode, each eligible PR is confirmed merged or has a reported blocking error; in dry-run mode, each eligible PR has a readiness result and a “would approve and merge” or blocking outcome. Each ineligible PR remains open with its reason recorded, and no later PR in a repository was processed before its predecessor's outcome was known.
+Completion criterion: every open Dependabot PR has a preview outcome, and every preview-eligible PR has either a successful readiness/CI result or a specific blocking reason.
 
-## Report
+### 4. Present the preview report
 
-State whether this was a dry run. Summarize the organizations and repositories enumerated, then list each processed PR as merged, would merge, excluded, or blocked with its reason. Include repositories that had no open Dependabot PRs. State any API/authentication errors that made the inventory incomplete.
+Before asking for approval, summarize the organizations and repositories enumerated, then list each Dependabot PR with the repo, its title, status, and reason. Make each PR title a clickable link to its GitHub pull request URL, for example `[<REPO>: Bump package from 1.2.3 to 1.2.4](https://github.com/OWNER/REPO/pull/123)`. Include repositories that had no open Dependabot PRs and state any API/authentication errors that made the inventory incomplete.
+
+Report successful candidates as “would approve and merge” with the selected merge method, and list excluded or blocked PRs with their reasons. The full report must be presented before the approval prompt.
+
+Completion criterion: the user has received the complete linked-PR preview report before being asked to approve any merges.
+
+### 5. Ask for approval, then merge
+
+After presenting the preview report, use the `ask_user` tool as described in Preview and approval. Process only the PRs the user authorized, one at a time in repository and ascending PR-number order, using the merge mode of the helper:
+
+```bash
+bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --merge
+```
+
+For a major development-dependency update, add `--require-checks`:
+
+```bash
+bash merge-dependabot-prs/process-pr.sh "$REPO" "$NUMBER" --merge --require-checks
+```
+
+The helper rechecks current readiness and CI before approval and merge. If a PR is blocked or fails, report the observed reason and continue to the next authorized PR. Never bypass required reviews, checks, queues, or repository rules, and never process a later PR in the same repository until the earlier authorized PR is confirmed merged or explicitly skipped.
+
+After processing, report each authorized PR as merged or blocked, retaining its title and clickable link. Keep the preview outcomes for unauthorized, excluded, and blocked PRs in the report.
+
+Completion criterion: every authorized PR is confirmed merged or has a reported blocking error; every unauthorized, excluded, or blocked PR remains unmerged with its reason recorded.
