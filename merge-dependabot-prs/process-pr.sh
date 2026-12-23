@@ -52,7 +52,7 @@ fi
 fetch_pr() {
   local response
   response=$(gh api "repos/$repo/pulls/$number") || return 1
-  IFS=$'\t' read -r state merged mergeable merge_state head_sha author title < <(
+  IFS=$'\t' read -r state merged mergeable merge_state head_sha author draft commit_count title < <(
     printf '%s' "$response" | jq -r '[
       .state,
       (.merged | tostring),
@@ -60,6 +60,8 @@ fetch_pr() {
       (.mergeable_state // "unknown"),
       .head.sha,
       .user.login,
+      (.draft | tostring),
+      (.commits | tostring),
       .title
     ] | @tsv'
   )
@@ -97,31 +99,87 @@ wait_for_event_or_poll() {
   sleep 30
 }
 
+check_commit_authors() {
+  local pages
+  if ! pages=$(gh api --paginate --slurp "repos/$repo/pulls/$number/commits?per_page=100"); then
+    printf 'BLOCKED: unable to read PR commits\n' >&2
+    return 1
+  fi
+  if ! printf '%s' "$pages" | jq -e --arg sha "$expected_head_sha" --argjson count "$commit_count" '
+    type == "array" and all(.[]; type == "array") and
+    (add | length > 0 and length == $count and .[-1].sha == $sha and
+      all(.[]; .author.login == "dependabot[bot]"))
+  ' >/dev/null; then
+    printf 'BLOCKED: cannot confirm that every PR commit is authored by dependabot[bot] at the classified head\n' >&2
+    return 1
+  fi
+}
+
+read_merge_route() {
+  local response
+  if ! response=$(gh api graphql \
+    -f owner="${repo%/*}" -f name="${repo#*/}" -F number="$number" \
+    -f query='
+      query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            headRefOid isMergeQueueEnabled
+          }
+        }
+      }'); then
+    printf 'BLOCKED: unable to read merge queue settings\n' >&2
+    return 1
+  fi
+  if ! printf '%s' "$response" | jq -e '
+    .errors == null and
+    (.data.repository.pullRequest |
+      (.headRefOid | type == "string") and
+      (.isMergeQueueEnabled | type == "boolean")
+    )
+  ' >/dev/null; then
+    printf 'BLOCKED: merge queue settings are unreadable\n' >&2
+    return 1
+  fi
+  head_sha=$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.headRefOid')
+  check_expected_head || return 1
+  queue_enabled=$(printf '%s' "$response" | jq -r '.data.repository.pullRequest.isMergeQueueEnabled')
+}
+
 wait_until_ready() {
   local deadline=$((SECONDS + 900))
   while true; do
+    check_expected_head || return 1
     [ "$state" = open ] || {
       printf 'BLOCKED: PR is no longer open (state=%s)\n' "$state" >&2
       return 1
     }
-    if [ "$mergeable" = true ] &&
-      [ "$merge_state" != behind ] &&
-      [ "$merge_state" != dirty ] &&
-      [ "$merge_state" != unknown ]; then
-      return 0
-    fi
-    if [ "$merge_state" = dirty ]; then
+    case "$draft" in
+      false) ;;
+      true) printf 'BLOCKED: PR is a draft\n' >&2; return 1 ;;
+      *) printf 'BLOCKED: PR draft status is unreadable\n' >&2; return 1 ;;
+    esac
+    if [ "$mergeable" = false ]; then
       printf 'BLOCKED: PR has merge conflicts\n' >&2
       return 1
     fi
-    if [ "$mergeable" = false ] &&
-      [ "$merge_state" != behind ] &&
-      [ "$merge_state" != unknown ]; then
-      printf 'BLOCKED: mergeable=%s merge_state=%s\n' "$mergeable" "$merge_state" >&2
-      return 1
-    fi
+    case "$merge_state" in
+      clean|blocked|unstable)
+        if [ "$mergeable" = true ]; then
+          return 0
+        fi
+        ;;
+      behind|unknown) ;;
+      dirty)
+        printf 'BLOCKED: PR has merge conflicts\n' >&2
+        return 1
+        ;;
+      *)
+        printf 'BLOCKED: unsupported merge state %s\n' "$merge_state" >&2
+        return 1
+        ;;
+    esac
     if [ "$SECONDS" -ge "$deadline" ]; then
-      printf 'BLOCKED: mergeability did not become ready within 15 minutes (mergeable=%s merge_state=%s)\n' \
+      printf 'BLOCKED: readiness did not become ready within 15 minutes (mergeable=%s merge_state=%s)\n' \
         "$mergeable" "$merge_state" >&2
       return 1
     fi
@@ -252,126 +310,88 @@ fi
 check_expected_head || exit 1
 printf 'PR %s#%s: %s\n' "$repo" "$number" "$title"
 
-attempt=1
-while [ "$attempt" -le 5 ]; do
-  wait_until_ready || exit 1
-  checked_sha=$head_sha
-  wait_for_checks || exit 1
+wait_until_ready || exit 1
+wait_for_checks || exit 1
+check_commit_authors || exit 1
+fetch_pr || {
+  printf 'BLOCKED: unable to re-fetch PR after checking CI and commits\n' >&2
+  exit 1
+}
+wait_until_ready || exit 1
+read_merge_route || exit 1
 
-  fetch_pr || {
-    printf 'BLOCKED: unable to re-fetch PR after CI\n' >&2
-    exit 1
-  }
-  [ "$state" = open ] || {
-    printf 'BLOCKED: PR state changed to %s after CI\n' "$state" >&2
-    exit 1
-  }
-  if [ "$head_sha" != "$checked_sha" ]; then
-    check_expected_head || exit 1
+if [ "$mode" = --dry-run ]; then
+  if [ "$queue_enabled" = true ]; then
+    printf 'WOULD APPROVE AND ENQUEUE (merge queue): %s#%s\n' "$repo" "$number"
+  else
+    printf 'WOULD APPROVE AND ATTEMPT MERGE (%s): %s#%s\n' "$method" "$repo" "$number"
   fi
-  wait_until_ready || exit 1
-  if [ "$head_sha" != "$checked_sha" ]; then
-    check_expected_head || exit 1
-  fi
+  exit 0
+fi
 
-  if [ "$mode" = --dry-run ]; then
-    printf 'WOULD APPROVE AND MERGE (%s): %s#%s\n' "$method" "$repo" "$number"
+if ! approval=$(gh api "repos/$repo/pulls/$number/reviews" \
+  --method POST \
+  -f event=APPROVE \
+  -f "commit_id=$expected_head_sha"); then
+  printf 'BLOCKED: PR approval failed\n' >&2
+  exit 1
+fi
+if ! printf '%s' "$approval" | jq -e \
+  --arg sha "$expected_head_sha" '.commit_id == $sha and .state == "APPROVED"' >/dev/null; then
+  printf 'BLOCKED: GitHub did not confirm approval for the classified head\n' >&2
+  exit 1
+fi
+printf 'Approved %s#%s\n' "$repo" "$number"
+fetch_pr || {
+  printf 'BLOCKED: unable to verify PR after approval\n' >&2
+  exit 1
+}
+check_expected_head || exit 1
+if [ "$state" != open ]; then
+  if [ "$state" = closed ] && [ "$merged" = true ]; then
+    printf 'MERGED by another actor: %s#%s\n' "$repo" "$number"
     exit 0
   fi
+  printf 'BLOCKED: PR state changed to %s after approval\n' "$state" >&2
+  exit 1
+fi
+read_merge_route || exit 1
 
-  if ! approval=$(gh api "repos/$repo/pulls/$number/reviews" \
-    --method POST \
-    -f event=APPROVE \
-    -f "commit_id=$expected_head_sha"); then
-    printf 'BLOCKED: PR approval failed\n' >&2
-    exit 1
-  fi
-  if ! printf '%s' "$approval" | jq -e \
-    --arg sha "$expected_head_sha" '.commit_id == $sha and .state == "APPROVED"' >/dev/null; then
-    printf 'BLOCKED: GitHub did not confirm approval for the classified head\n' >&2
-    exit 1
-  fi
-  printf 'Approved %s#%s\n' "$repo" "$number"
+merge_args=("--match-head-commit" "$expected_head_sha")
+merge_route=$method
+if [ "$queue_enabled" = true ]; then
+  merge_route='merge queue'
+  printf 'Submitting through the required merge queue\n'
+else
+  merge_args+=("--$method")
+fi
+if ! merge_output=$(gh pr merge "$number" --repo "$repo" "${merge_args[@]}" 2>&1); then
+  printf 'BLOCKED: merge failed: %s\n' "$merge_output" >&2
+  exit 1
+fi
+printf 'Merge submitted with %s: %s\n' "$merge_route" "$merge_output"
+
+merge_deadline=$((SECONDS + 900))
+while true; do
   fetch_pr || {
-    printf 'BLOCKED: unable to verify PR after approval\n' >&2
+    printf 'BLOCKED: merge submitted but final state could not be fetched\n' >&2
     exit 1
   }
   check_expected_head || exit 1
-  if [ "$state" != open ]; then
-    if [ "$state" = closed ] && [ "$merged" = true ]; then
-      printf 'MERGED by another actor: %s#%s\n' "$repo" "$number"
-      exit 0
-    fi
-    printf 'BLOCKED: PR state changed to %s after approval\n' "$state" >&2
+  if [ "$state" = closed ] && [ "$merged" = true ]; then
+    printf 'MERGED (%s): %s#%s\n' "$merge_route" "$repo" "$number"
+    exit 0
+  fi
+  if [ "$state" = closed ]; then
+    printf 'BLOCKED: PR closed without merged=true\n' >&2
     exit 1
   fi
-  wait_until_ready || exit 1
-  if [ "$head_sha" != "$checked_sha" ]; then
-    check_expected_head || exit 1
-  fi
-  if [ "$mergeable" != true ] || [ "$merge_state" != clean ]; then
-    printf 'BLOCKED: after approval mergeable=%s merge_state=%s; not merging\n' \
-      "$mergeable" "$merge_state" >&2
+  if [ "$SECONDS" -ge "$merge_deadline" ]; then
+    printf 'BLOCKED: merge was not confirmed within 15 minutes\n' >&2
     exit 1
   fi
-
-  if merge_output=$(gh pr merge "$number" --repo "$repo" "--$method" \
-    --match-head-commit "$checked_sha" 2>&1); then
-    merge_exit=0
-  else
-    merge_exit=$?
-  fi
-  if [ "$merge_exit" -ne 0 ]; then
-    printf 'Merge attempt failed: %s\n' "$merge_output" >&2
-    if printf '%s' "$merge_output" | grep -Eiq 'merge queue|queue.*required|require.*queue'; then
-      if merge_output=$(gh pr merge "$number" --repo "$repo" "--$method" \
-        --match-head-commit "$checked_sha" --auto 2>&1); then
-        merge_exit=0
-      else
-        merge_exit=$?
-      fi
-    fi
-  fi
-  if [ "$merge_exit" -ne 0 ] &&
-    printf '%s' "$merge_output" | grep -Eiq 'head.*(match|sha)|match.*head'; then
-    fetch_pr || {
-      printf 'BLOCKED: merge head changed and current PR state could not be fetched\n' >&2
-      exit 1
-    }
-    if [ "$state" = open ]; then
-      check_expected_head || exit 1
-    fi
-  fi
-  if [ "$merge_exit" -ne 0 ]; then
-    printf 'BLOCKED: merge failed: %s\n' "$merge_output" >&2
-    exit 1
-  fi
-  printf 'Merge submitted with %s: %s\n' "$method" "$merge_output"
-
-  merge_deadline=$((SECONDS + 900))
-  while true; do
-    fetch_pr || {
-      printf 'BLOCKED: merge submitted but final state could not be fetched\n' >&2
-      exit 1
-    }
-    if [ "$state" = closed ] && [ "$merged" = true ]; then
-      printf 'MERGED (%s): %s#%s\n' "$method" "$repo" "$number"
-      exit 0
-    fi
-    if [ "$state" = closed ]; then
-      printf 'BLOCKED: PR closed without merged=true\n' >&2
-      exit 1
-    fi
-    if [ "$SECONDS" -ge "$merge_deadline" ]; then
-      printf 'BLOCKED: merge was not confirmed within 15 minutes\n' >&2
-      exit 1
-    fi
-    wait_for_event_or_poll 'com.github.pull_request.state.changed.v1'
-  done
+  wait_for_event_or_poll 'com.github.pull_request.state.changed.v1'
 done
-
-printf 'BLOCKED: head changed repeatedly during checks\n' >&2
-exit 1
 )
 
 if [ "$#" -ne 2 ] ||
@@ -509,7 +529,7 @@ process_repository() (
       "$batch_require_checks" "$batch_head_sha" 2>&1); then
       printf '%s\n' "$process_output"
       if [ "$batch_mode" = --dry-run-batch ] &&
-        [[ "$process_output" == *'WOULD APPROVE AND MERGE ('* ]]; then
+        [[ "$process_output" == *'WOULD APPROVE'* ]]; then
         printf '%s\n' "$line" >>"$job_dir/ready.tsv"
         worker_ready=$((worker_ready + 1))
       fi

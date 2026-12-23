@@ -13,6 +13,7 @@ Process every eligible Dependabot pull request in non-archived repositories belo
 Approve and merge only a PR that meets every condition:
 
 - The author is exactly `dependabot[bot]`.
+- Every commit in the PR has GitHub's linked author login `dependabot[bot]`. Who pushed the commits does not affect eligibility; missing or unreadable commit authorship excludes the PR.
 - Every dependency update in the PR is confidently classified as a SemVer minor or patch update, or is a major update of a dependency explicitly declared in a development-only group or file. A major development-dependency update is eligible only when at least one CI check exists and every check passes. Major production/runtime updates, ambiguous security updates, prerelease changes, and unclassifiable updates are excluded.
 - The PR does not upgrade the Python interpreter/runtime. Python package and library updates remain eligible under the SemVer rules above.
 - The PR is open, mergeable, and has no merge conflicts.
@@ -20,13 +21,13 @@ Approve and merge only a PR that meets every condition:
 
 Treat missing version or dependency-scope evidence as ineligible. Do not treat an unreadable check result as “no checks.” Leave excluded PRs open and report why. Never bypass repository rules, required reviews, checks, or merge queues.
 
-Eligibility is tied to the exact head SHA whose dependency changes were classified. A head update attributed to `dependabot[bot]` requires fresh evidence, classification, readiness/CI checks, preview, and user approval for the new SHA. A head update by another actor, or one whose actor cannot be established, makes the PR ineligible.
+Eligibility is tied to the exact head SHA whose dependency changes were classified. Any head update requires fresh evidence, classification, commit-author and CI checks, preview, and user approval for the new SHA.
 
 ## Preview and approval
 
 Always begin with a preview: discover and classify PRs, check readiness and CI, then present the complete preview report before asking for approval. Do not approve or merge anything before that report is shown. Then use the `ask_user` tool to ask “Do you want to merge the eligible PRs?” Provide Yes/No options with Yes as the default, and accept free-text selections.
 
-- “Yes” authorizes all PRs reported as eligible and ready to merge, at exactly the head SHAs shown.
+- “Yes” authorizes approval and a merge or queue submission for all successful preview candidates at exactly the head SHAs shown. GitHub enforces repository requirements; an approval may remain on a PR whose merge is rejected.
 - “No”, a declined prompt, or a cancelled prompt authorizes no merges.
 - A free-text response may select a subset of eligible PRs or exclude specific PRs. Merge only the PRs clearly authorized by the response; clarify ambiguous selections before acting.
 - Excluded or blocked PRs are never included in the authorized set.
@@ -76,15 +77,6 @@ For grouped PRs, classify every dependency separately; exclude the whole PR if a
 
 Completion criterion: every open Dependabot PR in every repository has a recorded eligibility decision and a specific reason for each exclusion; any missing version or scope evidence is recorded as ineligible.
 
-If a later step reports a changed head, inspect the PR timeline and establish who updated it. For example, inspect force-push events with:
-
-```bash
-gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/timeline?per_page=100" |
-  jq 'add | map(select(.event == "head_ref_force_pushed"))'
-```
-
-Only treat the change as a Dependabot rebase when the timeline explicitly attributes the transition to `dependabot[bot]` and it leads to the current head. A commit author is not evidence of who pushed it. If the timeline does not establish the actor and transition unambiguously, or any head update was made by another actor, exclude the PR.
-
 ### 3. Preview repositories concurrently
 
 Write the eligible, classified PRs to the fixed per-user cache path `$HOME/.cache/merge-dependabot-prs/preview-batch.tsv`, in repository and PR-number order. Create its parent directory if needed and overwrite the file for each run. Use one row per PR with four tab-separated fields: `OWNER/REPO`, PR number, `yes` or `no` for whether checks are mandatory, and the exact head SHA recorded during classification. Set the check field to `yes` for any PR containing a major development-dependency update; otherwise use `no`. Do not include excluded or blocked PRs.
@@ -97,7 +89,11 @@ The batch helper requires Bash 5.1 or newer. It runs up to three repository work
 
 Preview applies the per-row check requirement and continues after blocked PRs so every candidate receives an outcome. It exits nonzero if any row is malformed or any preview is blocked; record each printed result, rather than treating a nonzero batch status as an inventory failure. The mode is dry-run-only and cannot approve or merge. It atomically writes `$HOME/.cache/merge-dependabot-prs/batch.tsv` with only rows whose preview succeeded, preserving the check requirement and classified SHA. This ready-to-merge file is not authorization; keep it until the approval decision, then clean up both batch files at the end.
 
-For each row, the helper re-reads the repository's merge settings and PR state, requires the current head to equal the classified SHA, waits for readiness, and runs and verifies any reported CI. A changed head blocks the row; never let the helper silently retry against a different SHA. A successful preview reports “WOULD APPROVE AND MERGE” with the selected method; a `BLOCKED` result means report the observed reason and do not treat that PR as eligible for approval.
+For each row, the helper re-reads the repository's merge settings and PR state, requires the current head to equal the classified SHA, verifies CI, and checks every PR commit's linked author using paginated results. It requires the complete commit count and classified head to match the evidence. A changed head blocks the row; never silently retry against a different SHA.
+
+The helper waits up to 15 minutes for `behind` or `unknown` mergeability, and blocks drafts, conflicts, and unsupported states. Non-conflicting `clean`, `blocked`, and `unstable` states may proceed after the commit-author and CI checks. GitHub, rather than a local reimplementation of branch protection, decides whether the eventual merge is allowed.
+
+A successful preview reports “WOULD APPROVE AND ATTEMPT MERGE” or “WOULD APPROVE AND ENQUEUE”, with the selected method or queue route. These are approval candidates, not guarantees that repository requirements will allow merging; a `BLOCKED` result is excluded from approval.
 
 When waiting for a Dependabot rebase or a queued merge, the helper uses `gh event listen` for pull-request head/conflict/state changes where available, then re-fetches the PR. Event subscriptions are preview-only on `github.com`, do not replay earlier events, and may miss events during a disconnect; the helper therefore rechecks state at bounded intervals and falls back to polling if event listening is unavailable.
 
@@ -111,7 +107,7 @@ Completion criterion: every open Dependabot PR has a preview outcome, and every 
 
 Before asking for approval, summarize the organizations and repositories enumerated, then list each Dependabot PR with the repo, its title, status, and reason. Make each PR title a clickable link to its GitHub pull request URL, for example `[<REPO>: Bump package from 1.2.3 to 1.2.4](https://github.com/OWNER/REPO/pull/123)`. Include repositories that had no open Dependabot PRs and state any API/authentication errors that made the inventory incomplete.
 
-Report successful candidates as “would approve and merge” with the selected merge method, and list excluded or blocked PRs with their reasons. The full report must be presented before the approval prompt.
+Report each successful candidate using its actual preview outcome and merge method or queue route. Explain that GitHub may still reject a merge after approval. List excluded or blocked PRs with their reasons. The full report must be presented before the approval prompt.
 
 Completion criterion: the user has received the complete linked-PR preview report before being asked to approve any merges.
 
@@ -129,7 +125,9 @@ The selection script rejects IDs that are not in the ready-to-merge batch. A “
 bash merge-dependabot-prs/process-pr.sh --merge-batch "$HOME/.cache/merge-dependabot-prs/batch.tsv"
 ```
 
-Run merge mode only after authorization, and only when `batch.tsv` has authorized entries. It uses the same repository worker pool as preview, while keeping merges serial within each repository. The helper requires the current head to match the classified SHA, pins the approval review to that SHA, rechecks readiness and CI, and uses `--match-head-commit` when merging. If a head changes, it blocks that PR and skips later rows for that repository. For a verified Dependabot rebase, re-run evidence and classification, then preview and request approval for the new SHA before merging; do not carry the old authorization forward. If another actor updated the head or attribution is uncertain, exclude the PR. Workers for other repositories continue independently. Report each result. Never bypass required reviews, checks, queues, or repository rules.
+Run merge mode only after authorization, and only when `batch.tsv` has authorized entries. It uses the same repository worker pool as preview, while keeping merges serial within each repository. The helper repeats the commit-author and CI checks, requires the current head to match the classified SHA, and pins the approval review and merge submission to that SHA. GitHub enforces branch protection; report a rejected submission as blocked, even if approval succeeded. For a required merge queue, it submits through GitHub CLI's queue path without a direct merge-method flag, admin bypass, or speculative auto-merge fallback. It waits up to 15 minutes for a confirmed merge.
+
+If a head changes, the helper blocks that PR and skips later rows for that repository. Re-run evidence and classification, then preview and request approval for the new SHA before merging; do not carry the old authorization forward. The new head remains eligible only if all its PR commits are authored by Dependabot, regardless of who pushed them. Workers for other repositories continue independently. Report each result. Never bypass required reviews, checks, queues, or repository rules.
 
 After processing (or when the user declines), remove temporary batch files with:
 

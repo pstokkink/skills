@@ -37,6 +37,19 @@ wait_for_marker() {
   return 1
 }
 
+if [ "$1" = api ] && [[ "${*: -1}" =~ ^repos/example/[^/]+/pulls/[0-9]+/commits\?per_page=100$ ]]; then
+  if [ "${FAKE_GH_COMMIT_ERROR:-no}" = yes ]; then
+    printf 'Commit API unavailable\n' >&2
+    exit 1
+  fi
+  if [ "${FAKE_GH_UPDATE_HEAD_DURING_COMMITS:-no}" = yes ]; then
+    printf changed >"$FAKE_GH_STATE"
+  fi
+  default_commit_pages='[[{"sha":"0123456789abcdef0123456789abcdef01234567","author":{"login":"dependabot[bot]"}}]]'
+  printf '%s\n' "${FAKE_GH_COMMIT_PAGES:-$default_commit_pages}"
+  exit 0
+fi
+
 if [ "$1" = api ] && [[ "$2" =~ ^repos/example/(parallel-[a-d])(/pulls/([0-9]+)(/reviews)?)?$ ]]; then
   parallel_repo=${BASH_REMATCH[1]}
   parallel_number=${BASH_REMATCH[3]}
@@ -62,9 +75,9 @@ if [ "$1" = api ] && [[ "$2" =~ ^repos/example/(parallel-[a-d])(/pulls/([0-9]+)(
       exit 1
     fi
     if [ -f "$FAKE_GH_PARALLEL_DIR/merged-$parallel_repo-$parallel_number" ]; then
-      printf '%s\n' '{"state":"closed","merged":true,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Parallel dependency update"}'
+      printf '%s\n' '{"state":"closed","merged":true,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"draft":false,"commits":1,"title":"Parallel dependency update"}'
     else
-      printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Parallel dependency update"}'
+      printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"draft":false,"commits":1,"title":"Parallel dependency update"}'
     fi
   fi
   exit 0
@@ -106,8 +119,25 @@ fi
 if [ "$1" = auth ] && [ "$2" = status ]; then exit 0; fi
 if [ "$1" = event ] && [ "$2" = listen ] && [ "$3" = --help ]; then exit 0; fi
 if [ "$1" = event ] && [ "$2" = listen ]; then
-  printf clean >"$FAKE_GH_STATE"
+  if [ "$(cat "$FAKE_GH_STATE")" = queued ]; then
+    printf merged >"$FAKE_GH_STATE"
+  else
+    printf clean >"$FAKE_GH_STATE"
+  fi
   printf '%s\n' 'com.github.pull_request.head.changed.v1'
+  exit 0
+fi
+
+if [ "$1" = api ] && [ "$2" = graphql ]; then
+  if [ "${FAKE_GH_ROUTE_ERROR:-no}" = yes ]; then
+    printf '{"errors":[{"message":"Forbidden"}],"data":{"repository":null}}\n'
+    exit 1
+  fi
+  jq -n --argjson queue "${FAKE_GH_QUEUE_ENABLED:-false}" '
+    {data: {repository: {pullRequest: {
+      headRefOid: "0123456789abcdef0123456789abcdef01234567",
+      isMergeQueueEnabled: $queue
+    }}}}'
   exit 0
 fi
 
@@ -119,17 +149,26 @@ if [ "$1" = api ]; then
       ;;
     repos/example/project/pulls/42|repos/example/project/pulls/43)
       state=$(cat "$FAKE_GH_STATE")
+      pr_state=open
+      pr_merged=false
+      pr_sha=0123456789abcdef0123456789abcdef01234567
+      merge_state=$state
       if [ "$state" = merged ]; then
-        printf '%s\n' '{"state":"closed","merged":true,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Bump package from 1.2.3 to 1.2.4"}'
-      elif [ "$state" = clean ]; then
-        printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Bump package from 1.2.3 to 1.2.4"}'
-      elif [ "$state" = behind ]; then
-        printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"behind","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Bump package from 1.2.3 to 1.2.4"}'
+        pr_state=closed
+        pr_merged=true
+        merge_state=clean
       elif [ "$state" = changed ]; then
-        printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"clean","head":{"sha":"abcdef0123456789abcdef0123456789abcdef01"},"user":{"login":"dependabot[bot]"},"title":"Bump package from 1.2.3 to 1.2.4"}'
-      else
-        printf '%s\n' '{"state":"open","merged":false,"mergeable":true,"mergeable_state":"blocked","head":{"sha":"0123456789abcdef0123456789abcdef01234567"},"user":{"login":"dependabot[bot]"},"title":"Bump package from 1.2.3 to 1.2.4"}'
+        pr_sha=abcdef0123456789abcdef0123456789abcdef01
+        merge_state=clean
       fi
+      jq -n --arg state "$pr_state" --arg original_state "$state" \
+        --arg merge_state "$merge_state" --arg sha "$pr_sha" \
+        --argjson merged "$pr_merged" --argjson count "${FAKE_GH_COMMIT_COUNT:-1}" '
+        {state: $state, merged: $merged,
+         mergeable: (if $merge_state == "unknown" then null else $merge_state != "dirty" end),
+         mergeable_state: $merge_state, head: {sha: $sha},
+         user: {login: "dependabot[bot]"}, draft: ($original_state == "draft"),
+         commits: $count, title: "Bump package from 1.2.3 to 1.2.4"}'
       exit 0
       ;;
   esac
@@ -175,14 +214,22 @@ if [ "$1" = api ] &&
   if [ "${FAKE_GH_UPDATE_HEAD_AFTER_APPROVAL:-no}" = yes ]; then
     printf changed >"$FAKE_GH_STATE"
   else
-    printf clean >"$FAKE_GH_STATE"
+    printf '%s' "${FAKE_GH_AFTER_APPROVAL_STATE:-clean}" >"$FAKE_GH_STATE"
   fi
   printf '%s\n' '{"commit_id":"0123456789abcdef0123456789abcdef01234567","state":"APPROVED"}'
   exit 0
 fi
 
 if [ "$1" = pr ] && [ "$2" = merge ]; then
-  printf merged >"$FAKE_GH_STATE"
+  if [ "${FAKE_GH_MERGE_ERROR:-no}" = yes ]; then
+    printf 'GitHub: required reviews are still missing\n' >&2
+    exit 1
+  fi
+  if [ "${FAKE_GH_QUEUE_DELAY:-no}" = yes ]; then
+    printf queued >"$FAKE_GH_STATE"
+  else
+    printf merged >"$FAKE_GH_STATE"
+  fi
   exit 0
 fi
 
@@ -204,6 +251,15 @@ run_batch() {
     FAKE_GH_BATCH_MODE="$batch_mode" \
     FAKE_GH_PARALLEL_DIR="${FAKE_GH_PARALLEL_DIR:-$tmp_dir/parallel}" \
     FAKE_GH_PARALLEL_FAIL="${FAKE_GH_PARALLEL_FAIL:-no}" \
+    FAKE_GH_COMMIT_PAGES="${FAKE_GH_COMMIT_PAGES:-}" \
+    FAKE_GH_COMMIT_COUNT="${FAKE_GH_COMMIT_COUNT:-1}" \
+    FAKE_GH_COMMIT_ERROR="${FAKE_GH_COMMIT_ERROR:-no}" \
+    FAKE_GH_UPDATE_HEAD_DURING_COMMITS="${FAKE_GH_UPDATE_HEAD_DURING_COMMITS:-no}" \
+    FAKE_GH_ROUTE_ERROR="${FAKE_GH_ROUTE_ERROR:-no}" \
+    FAKE_GH_AFTER_APPROVAL_STATE="${FAKE_GH_AFTER_APPROVAL_STATE:-clean}" \
+    FAKE_GH_MERGE_ERROR="${FAKE_GH_MERGE_ERROR:-no}" \
+    FAKE_GH_QUEUE_ENABLED="${FAKE_GH_QUEUE_ENABLED:-false}" \
+    FAKE_GH_QUEUE_DELAY="${FAKE_GH_QUEUE_DELAY:-no}" \
     FAKE_GH_CHECK_BUCKET="${FAKE_GH_CHECK_BUCKET:-pass}" \
     FAKE_GH_CHECK_SEQUENCE="${FAKE_GH_CHECK_SEQUENCE:-}" \
     FAKE_GH_UPDATE_HEAD_DURING_CHECKS="${FAKE_GH_UPDATE_HEAD_DURING_CHECKS:-no}" \
@@ -241,7 +297,7 @@ grep -q 'Usage: .*--dry-run-batch.*--merge-batch' "$tmp_dir/single.out"
 : >"$tmp_dir/gh.log"
 printf blocked >"$tmp_dir/state"
 dry_run_output=$(run_one_row_batch --dry-run)
-[[ "$dry_run_output" == *'WOULD APPROVE AND MERGE (squash)'* ]]
+[[ "$dry_run_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash)'* ]]
 if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
   printf 'Dry run attempted a mutating PR command\n' >&2
   exit 1
@@ -255,18 +311,119 @@ grep -q '^api repos/example/project/pulls/42/reviews --method POST -f event=APPR
 grep -q '^pr merge 42 .*--squash' "$tmp_dir/gh.log"
 grep -q '^pr merge 42 .*--match-head-commit 0123456789abcdef0123456789abcdef01234567' "$tmp_dir/gh.log"
 
+commit_pages='[[{"sha":"older-commit","author":{"login":"dependabot[bot]"},"committer":{"login":"someone"}}],[{"sha":"0123456789abcdef0123456789abcdef01234567","author":{"login":"dependabot[bot]"}}]]'
+: >"$tmp_dir/gh.log"
+printf blocked >"$tmp_dir/state"
+authored_output=$(FAKE_GH_COMMIT_PAGES="$commit_pages" FAKE_GH_COMMIT_COUNT=2 run_one_row_batch --merge)
+[[ "$authored_output" == *'MERGED (squash)'* ]]
+grep -q '^api --paginate --slurp repos/example/project/pulls/42/commits?per_page=100$' "$tmp_dir/gh.log"
+
+for blocker in mixed-author missing-author empty malformed truncated stale unreadable head-change; do
+  : >"$tmp_dir/gh.log"
+  printf blocked >"$tmp_dir/state"
+  if (
+    case "$blocker" in
+      mixed-author)
+        export FAKE_GH_COMMIT_PAGES='[[{"sha":"older-commit","author":{"login":"someone"}}],[{"sha":"0123456789abcdef0123456789abcdef01234567","author":{"login":"dependabot[bot]"}}]]'
+        export FAKE_GH_COMMIT_COUNT=2
+        ;;
+      missing-author) export FAKE_GH_COMMIT_PAGES='[[{"sha":"0123456789abcdef0123456789abcdef01234567","author":null}]]' ;;
+      empty) export FAKE_GH_COMMIT_PAGES='[[]]' ;;
+      malformed) export FAKE_GH_COMMIT_PAGES='{"message":"unexpected"}' ;;
+      truncated) export FAKE_GH_COMMIT_COUNT=2 ;;
+      stale) export FAKE_GH_COMMIT_PAGES='[[{"sha":"different-head","author":{"login":"dependabot[bot]"}}]]' ;;
+      unreadable) export FAKE_GH_COMMIT_ERROR=yes ;;
+      head-change) export FAKE_GH_UPDATE_HEAD_DURING_COMMITS=yes ;;
+    esac
+    run_one_row_batch --merge
+  ) >"$tmp_dir/commits-blocked.out" 2>&1; then
+    printf 'Commit evidence %s unexpectedly allowed a merge\n' "$blocker" >&2
+    exit 1
+  fi
+  grep -q 'BLOCKED:' "$tmp_dir/commits-blocked.out"
+  if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
+    printf 'Rejected commit evidence was followed by an approval or merge\n' >&2
+    exit 1
+  fi
+done
+
+for blocker in draft dirty future; do
+  : >"$tmp_dir/gh.log"
+  printf '%s' "$blocker" >"$tmp_dir/state"
+  if run_one_row_batch --merge >"$tmp_dir/readiness-blocked.out" 2>&1; then
+    printf 'Readiness blocker %s unexpectedly allowed a merge\n' "$blocker" >&2
+    exit 1
+  fi
+  grep -q 'BLOCKED:' "$tmp_dir/readiness-blocked.out"
+  if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
+    printf 'Readiness blocker was followed by an approval or merge\n' >&2
+    exit 1
+  fi
+done
+
+: >"$tmp_dir/gh.log"
+printf clean >"$tmp_dir/state"
+if FAKE_GH_ROUTE_ERROR=yes run_one_row_batch --merge >"$tmp_dir/queue-error.out" 2>&1; then
+  printf 'Unreadable merge queue settings unexpectedly allowed a merge\n' >&2
+  exit 1
+fi
+grep -q 'BLOCKED: unable to read merge queue settings' "$tmp_dir/queue-error.out"
+if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
+  printf 'Unreadable queue settings were followed by an approval or merge\n' >&2
+  exit 1
+fi
+
+: >"$tmp_dir/gh.log"
+printf unstable >"$tmp_dir/state"
+unstable_output=$(run_one_row_batch --dry-run)
+[[ "$unstable_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash)'* ]]
+[[ ! -s "$tmp_dir/sleeps.log" ]]
+
+: >"$tmp_dir/gh.log"
+printf blocked >"$tmp_dir/state"
+if FAKE_GH_AFTER_APPROVAL_STATE=blocked FAKE_GH_MERGE_ERROR=yes \
+  run_one_row_batch --merge >"$tmp_dir/rejected-merge.out" 2>&1; then
+  printf 'GitHub merge rejection unexpectedly reported success\n' >&2
+  exit 1
+fi
+grep -q 'Approved example/project#42' "$tmp_dir/rejected-merge.out"
+grep -q 'BLOCKED: merge failed: GitHub: required reviews are still missing' "$tmp_dir/rejected-merge.out"
+[[ "$(grep -c '^pr merge ' "$tmp_dir/gh.log")" -eq 1 ]]
+
+: >"$tmp_dir/gh.log"
+printf blocked >"$tmp_dir/state"
+queue_preview=$(FAKE_GH_QUEUE_ENABLED=true run_one_row_batch --dry-run)
+[[ "$queue_preview" == *'WOULD APPROVE AND ENQUEUE (merge queue)'* ]]
+[[ "$(cat "$tmp_dir/home/.cache/merge-dependabot-prs/batch.tsv")" = "$(printf 'example/project\t42\tno\t%s' "$head_sha")" ]]
+if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
+  printf 'Queue preview attempted an approval or merge\n' >&2
+  exit 1
+fi
+
+: >"$tmp_dir/gh.log"
+printf blocked >"$tmp_dir/state"
+queue_output=$(FAKE_GH_QUEUE_ENABLED=true FAKE_GH_AFTER_APPROVAL_STATE=blocked \
+  FAKE_GH_QUEUE_DELAY=yes run_one_row_batch --merge)
+[[ "$queue_output" == *'MERGED (merge queue)'* ]]
+grep -q '^pr merge 42 --repo example/project --match-head-commit 0123456789abcdef0123456789abcdef01234567$' "$tmp_dir/gh.log"
+grep -q '^event listen --resource .*com.github.pull_request.state.changed.v1' "$tmp_dir/gh.log"
+if grep -Eq '^pr merge .*--(admin|auto|squash|merge|rebase)( |$)' "$tmp_dir/gh.log"; then
+  printf 'Queue submission used a direct merge or bypass flag\n' >&2
+  exit 1
+fi
+
 : >"$tmp_dir/gh.log"
 printf behind >"$tmp_dir/state"
 event_output=$(FAKE_GH_EVENT=head-changed run_one_row_batch --dry-run)
 [[ "$event_output" == *'Observed PR event: com.github.pull_request.head.changed.v1'* ]]
-[[ "$event_output" == *'WOULD APPROVE AND MERGE (squash)'* ]]
+[[ "$event_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash)'* ]]
 grep -q '^event listen ' "$tmp_dir/gh.log"
 
 : >"$tmp_dir/gh.log"
 printf blocked >"$tmp_dir/state"
 empty_output=$(FAKE_GH_CHECK_BUCKET=none run_one_row_batch --dry-run)
 [[ "$empty_output" == *'no checks reported; proceeding'* ]]
-[[ "$empty_output" == *'WOULD APPROVE AND MERGE (squash)'* ]]
+[[ "$empty_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash)'* ]]
 [[ ! -s "$tmp_dir/sleeps.log" ]]
 
 : >"$tmp_dir/gh.log"
@@ -418,8 +575,8 @@ printf 'example/project\t42\tno\t%s\nexample/project\t43\tyes\t%s\n' \
 : >"$tmp_dir/gh.log"
 printf blocked >"$tmp_dir/state"
 batch_output=$(run_batch --dry-run-batch)
-[[ "$batch_output" == *'WOULD APPROVE AND MERGE (squash): example/project#42'* ]]
-[[ "$batch_output" == *'WOULD APPROVE AND MERGE (squash): example/project#43'* ]]
+[[ "$batch_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash): example/project#42'* ]]
+[[ "$batch_output" == *'WOULD APPROVE AND ATTEMPT MERGE (squash): example/project#43'* ]]
 [[ "$batch_output" == *'Batch dry-run complete: 2 PR(s), 0 blocked'* ]]
 ready_batch_file=$tmp_dir/home/.cache/merge-dependabot-prs/batch.tsv
 [[ "$(cat "$ready_batch_file")" = "$(printf 'example/project\t42\tno\t%s\nexample/project\t43\tyes\t%s' "$head_sha" "$head_sha")" ]]
@@ -446,7 +603,7 @@ if FAKE_GH_CHECK_SEQUENCE=pending run_batch --dry-run-batch >"$tmp_dir/batch-tim
   exit 1
 fi
 grep -q 'BLOCKED: CI did not pass within 15 minutes' "$tmp_dir/batch-timeout.out"
-grep -q 'WOULD APPROVE AND MERGE (squash): example/project#43' "$tmp_dir/batch-timeout.out"
+grep -q 'WOULD APPROVE AND ATTEMPT MERGE (squash): example/project#43' "$tmp_dir/batch-timeout.out"
 [[ "$(cat "$ready_batch_file")" = "$(printf 'example/project\t43\tyes\t%s' "$head_sha")" ]]
 if grep -Eq '^api .*reviews|^pr merge ' "$tmp_dir/gh.log"; then
   printf 'Timed-out batch preview attempted an approval or merge\n' >&2
@@ -460,7 +617,7 @@ if FAKE_GH_FAIL_ON=42 run_batch --dry-run-batch >"$tmp_dir/batch-failure.out" 2>
   exit 1
 fi
 grep -q 'Batch preview blocked: example/project#42' "$tmp_dir/batch-failure.out"
-grep -q 'WOULD APPROVE AND MERGE (squash): example/project#43' "$tmp_dir/batch-failure.out"
+grep -q 'WOULD APPROVE AND ATTEMPT MERGE (squash): example/project#43' "$tmp_dir/batch-failure.out"
 grep -q 'Batch dry-run complete: 2 PR(s), 1 blocked' "$tmp_dir/batch-failure.out"
 [[ "$(cat "$ready_batch_file")" = "$(printf 'example/project\t43\tyes\t%s' "$head_sha")" ]]
 grep -q '^api repos/example/project/pulls/43$' "$tmp_dir/gh.log"
