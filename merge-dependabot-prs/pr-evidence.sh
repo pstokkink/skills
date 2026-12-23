@@ -41,7 +41,7 @@ if ! printf '%s' "$pull_request" | jq '{
   body_updates: [
     (.body // "")
     | split("\n")[]
-    | select(test("Updates `.*` from .* to "; "i"))
+    | select(test("^Updates `[^`]+` from [^[:space:]]+ to [^[:space:]]+$"; "i"))
   ]
 }'; then
   printf 'ERROR: unable to parse %s pull request %s\n' "$repo" "$number" >&2
